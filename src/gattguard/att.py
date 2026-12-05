@@ -38,6 +38,7 @@ MAX_VALUE = 512
 MAX_FRAMES = 16
 MAX_HANDLE = 0xFFFF
 HEX_CHARS = "0123456789abcdef"
+DEFAULT_HANDLES = {5: {"perm": PERM_RW, "value": "0102"}}
 
 
 def _int(value, low, high):
@@ -74,12 +75,14 @@ def parse_pdu(document):
     if not isinstance(document, dict):
         raise ValueError(ERROR)
     kind = document.get("op")
+    if not isinstance(kind, str) or kind not in FIELDS:
+        raise ValueError(ERROR)
     if set(document) != FIELDS[kind]:
         raise ValueError(ERROR)
-    handle = _int(document["handle"], 0, MAX_HANDLE)
+    handle = _int(document["handle"], 1, MAX_HANDLE)
     pdu = {"op": kind, "handle": handle}
     if "value" in FIELDS[kind]:
-        pdu["value"] = _hex(document["value"], 2, 4 * MAX_VALUE)
+        pdu["value"] = _hex(document["value"], 2, 2 * MAX_VALUE)
     if "offset" in FIELDS[kind]:
         pdu["offset"] = _int(document["offset"], 0, MAX_VALUE)
     return pdu
@@ -89,41 +92,75 @@ def open_session(mtu=MIN_MTU, handles=None, notify=()):
     """Build the session that owns the handle table."""
     mtu = _int(mtu, MIN_MTU, MAX_MTU)
     table = {}
-    for handle, entry in (handles or {5: {"perm": PERM_RW, "value": "0102"}}).items():
+    for handle, entry in (handles if handles is not None else DEFAULT_HANDLES).items():
         handle = _int(handle, 1, MAX_HANDLE)
         if not isinstance(entry, dict) or set(entry) != {"perm", "value"}:
             raise ValueError(ERROR)
         table[handle] = {"perm": _int(entry["perm"], 0, 3), "value": _hex(entry["value"], 0, 2 * MAX_VALUE)}
-    return {"state": "ready", "mtu": mtu, "handles": table, "notify": set(notify)}
+    try:
+        subscriptions = set(notify)
+    except TypeError:
+        raise ValueError(ERROR) from None
+    for handle in subscriptions:
+        _int(handle, 1, MAX_HANDLE)
+    return {"state": "ready", "mtu": mtu, "handles": table, "notify": subscriptions}
+
+
+def _kind(pdu):
+    if not isinstance(pdu, dict):
+        raise ValueError(ERROR)
+    op = pdu.get("op")
+    if not isinstance(op, str) or op not in KINDS:
+        raise ValueError(ERROR)
+    return op
+
+
+def _ready(state):
+    if not isinstance(state, dict) or state.get("state") != "ready":
+        raise ValueError(ERROR)
+    if not isinstance(state.get("handles"), dict) or not isinstance(state.get("notify"), (set, frozenset)):
+        raise ValueError(ERROR)
+    return state
 
 
 def check_mtu(state, pdu):
     """A single write must fit the MTU minus three bytes."""
-    if not isinstance(state, dict) or state.get("state") != "ready":
-        raise ValueError(ERROR)
-    _int(state["mtu"], MIN_MTU, MAX_MTU)
-    if pdu["op"] == "prepare":
-        if pdu["offset"] + len(pdu["value"]) // 2 > MAX_VALUE:
+    _ready(state)
+    _int(state.get("mtu"), MIN_MTU, MAX_MTU)
+    op = _kind(pdu)
+    length = 0
+    if op in ("write", "prepare"):
+        if not isinstance(pdu.get("value"), str):
+            raise ValueError(ERROR)
+        length = len(pdu["value"]) // 2
+    if op == "write":
+        if length > state["mtu"] - 3:
+            raise ValueError(ERROR)
+    elif op == "prepare":
+        offset = pdu.get("offset")
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            raise ValueError(ERROR)
+        if offset + length > MAX_VALUE:
             raise ValueError(ERROR)
     return state
 
 
 def authorize(state, pdu):
     """Map the permission level and the subscription onto the operation."""
-    if not isinstance(state, dict) or state.get("state") != "ready":
-        raise ValueError(ERROR)
-    entry = state["handles"].get(pdu["handle"])
+    _ready(state)
+    op = _kind(pdu)
+    entry = state["handles"].get(pdu.get("handle"))
     if entry is None:
         raise ValueError(ERROR)
     perm = entry["perm"]
-    if pdu["op"] == "read":
-        if perm not in (PERM_READ, PERM_WRITE, PERM_RW, PERM_SECURE):
+    if op == "read":
+        if perm not in (PERM_READ, PERM_RW, PERM_SECURE):
             raise ValueError(ERROR)
-    elif pdu["op"] in ("write", "prepare"):
+    elif op in ("write", "prepare"):
         if perm not in (PERM_WRITE, PERM_RW, PERM_SECURE):
             raise ValueError(ERROR)
     else:
-        if perm not in (PERM_WRITE, PERM_RW, PERM_SECURE):
+        if perm not in (PERM_SECURE,):
             raise ValueError(ERROR)
         if pdu["handle"] not in state["notify"]:
             raise ValueError(ERROR)
@@ -132,21 +169,33 @@ def authorize(state, pdu):
 
 def deliver(state, pdu):
     """Splice a written value into the handle at the given offset."""
-    if not isinstance(state, dict) or state.get("state") != "ready":
-        raise ValueError(ERROR)
+    _ready(state)
+    op = _kind(pdu)
     table = {handle: dict(entry) for handle, entry in state["handles"].items()}
     out = {"state": "ready", "mtu": state["mtu"], "handles": table, "notify": set(state["notify"])}
-    if pdu["op"] in ("write", "prepare"):
+    if op in ("write", "prepare"):
+        entry = table.get(pdu.get("handle"))
+        if entry is None:
+            raise ValueError(ERROR)
+        fresh = _hex(pdu.get("value"), 2, 2 * MAX_VALUE)
         offset = pdu.get("offset", 0)
-        fresh = pdu["value"]
-        table[pdu["handle"]]["value"] = fresh
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError(ERROR)
+        old = entry["value"]
+        if offset > len(old) // 2:
+            raise ValueError(ERROR)
+        head = old[: 2 * offset]
+        tail = old[2 * (offset + len(fresh) // 2):]
+        spliced = head + fresh + tail
+        if len(spliced) // 2 > MAX_VALUE:
+            raise ValueError(ERROR)
+        entry["value"] = spliced
     return out
 
 
 def subscribe(state, handle, on=True):
     """Add or drop a notification subscription."""
-    if not isinstance(state, dict) or state.get("state") != "ready":
-        raise ValueError(ERROR)
+    _ready(state)
     handle = _int(handle, 1, MAX_HANDLE)
     if handle not in state["handles"] or not isinstance(on, bool):
         raise ValueError(ERROR)
@@ -162,9 +211,9 @@ def subscribe(state, handle, on=True):
 
 def store_digest(state):
     """Fold every handle and its value into one value."""
-    if not isinstance(state, dict) or state.get("state") != "ready":
-        raise ValueError(ERROR)
-    lines = ["%d=%s" % (handle, state["handles"][handle]["value"]) for handle in state["handles"]]
+    _ready(state)
+    lines = ["%d=%s" % (handle, state["handles"][handle]["value"])
+             for handle in sorted(state["handles"])]
     return hashlib.sha256("\n".join(lines).encode("ascii")).hexdigest()
 
 
@@ -188,8 +237,7 @@ def _refuse(stage, reason, state):
 
 def run_session(state, frames):
     """Walk pdu, mtu, permission and delivery for every frame."""
-    if not isinstance(state, dict) or state.get("state") != "ready":
-        raise ValueError(ERROR)
+    _ready(state)
     if not isinstance(frames, (list, tuple)) or not 1 <= len(frames) <= MAX_FRAMES:
         raise ValueError(ERROR)
     work = state
@@ -206,7 +254,7 @@ def run_session(state, frames):
         try:
             authorize(work, pdu)
         except ValueError:
-            return _refuse("permission", "permission_refused", work)
+            return _refuse("permission", "permission_refused", state)
         try:
             work = deliver(work, pdu)
         except ValueError:
